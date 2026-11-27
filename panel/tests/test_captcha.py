@@ -1,4 +1,6 @@
 """Captcha failures are actionable without exposing provider data or answers."""
+import json
+
 import httpx
 import pytest
 
@@ -16,6 +18,7 @@ def captcha_site(monkeypatch):
 	def vision(request):
 		if isinstance(provider['response'], Exception):
 			raise provider['response']
+		provider['request'] = request
 		return provider['response']
 
 	def client(**kwargs):
@@ -41,7 +44,7 @@ def captcha_site(monkeypatch):
 	(httpx.Response(400, json={'error': 'provider-private'}), 'HTTP 400'),
 	(httpx.ReadTimeout('Authorization private-api-key provider-private'), '请求超时'),
 	(httpx.ConnectError('private-api-key provider-private'), '连接失败'),
-	(httpx.Response(200, json={'choices': [{'message': {'content': ''}}]}), '未返回可用内容'),
+	(httpx.Response(200, json={'output': []}), '未返回可用内容'),
 	(httpx.Response(200, text='provider-private'), '响应无法解析'),
 ])
 async def test_provider_http_failure_reaches_outcome_without_secrets(captcha_site, capsys, response, summary):
@@ -58,7 +61,7 @@ async def test_provider_http_failure_reaches_outcome_without_secrets(captcha_sit
 		assert secret not in outcome.error + captured.out + captured.err
 
 async def test_wrong_answers_are_retried_without_logging_answers(captcha_site, monkeypatch, capsys):
-	captcha_site['response'] = httpx.Response(200, json={'choices': [{'message': {'content': 'AB123'}}]})
+	captcha_site['response'] = httpx.Response(200, json={'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': 'AB123'}]}]})
 	attempts = []
 	def site(request):
 		if request.url.path == '/api/user/checkin':
@@ -75,5 +78,31 @@ async def test_wrong_answers_are_retried_without_logging_answers(captcha_site, m
 
 
 async def test_solver_compatibility_returns_clean_answer(captcha_site):
-	captcha_site['response'] = httpx.Response(200, json={'choices': [{'message': {'content': 'AB123'}}]})
+	captcha_site['response'] = httpx.Response(200, json={'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': 'AB123'}]}]})
 	assert await captcha.solve_image('base64-image') == 'AB123'
+
+
+@pytest.mark.parametrize('image', ['base64-image', 'data:image/jpeg;base64,base64-image'])
+@pytest.mark.parametrize('body', [
+	{'output': [
+		{'type': 'reasoning', 'summary': []},
+		{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'AB123'}]},
+	]},
+	{'output_text': 'AB123'},
+])
+async def test_image_recognition_uses_responses_with_low_reasoning(captcha_site, image, body):
+	captcha_site['response'] = httpx.Response(200, json=body)
+	result = await captcha.solve_image_result(image)
+	assert result.answer == 'AB123', result.error
+	request = captcha_site['request']
+	assert request.url.path == '/v1/responses'
+	payload = json.loads(request.content)
+	assert payload['reasoning'] == {'effort': 'low'}
+	assert payload['max_output_tokens'] == 1500
+	assert 'messages' not in payload
+	content = payload['input'][0]['content']
+	assert content[0]['type'] == 'input_text'
+	assert '识别图片' in content[0]['text']
+	assert '验证码' not in content[0]['text']
+	assert 'captcha' not in content[0]['text'].lower()
+	assert content[1] == {'type': 'input_image', 'image_url': image if image.startswith('data:') else f'data:image/png;base64,{image}'}

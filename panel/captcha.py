@@ -34,7 +34,7 @@ VISION_TIMEOUT_S = 60.0
 DEFAULT_MODEL = 'auto'
 # 站点验证码是「大写字母 + 数字」的定长串，实测 5 位。提示里说清楚，模型更稳。
 PROMPT = (
-	'这是一张登录签到用的图形验证码，字符为大写字母和数字，共5位。'
+	'请识别图片中的文字，字符为大写字母和数字，共5位。'
 	'只输出这5个字符，不要任何解释、标点、空格或换行。'
 )
 
@@ -90,16 +90,16 @@ async def solve_image_result(image: str) -> SolveResult:
 
 	payload = {
 		'model': model,
-		'messages': [{
+		'input': [{
 			'role': 'user',
 			'content': [
-				{'type': 'text', 'text': PROMPT},
-				{'type': 'image_url', 'image_url': {'url': url}},
+				{'type': 'input_text', 'text': PROMPT},
+				{'type': 'input_image', 'image_url': url},
 			],
 		}],
-		# 够宽：网关的 auto 常路由到**推理模型**（deepseek-v4.1-flash 等），思考过程也计入
-		# completion_tokens。给窄了（如 200）它会先把预算烧在 reasoning 上，content 直接空。
-		'max_tokens': 1500,
+		'reasoning': {'effort': 'low'},
+		# 输出预算包含推理 token，保留足够空间让模型返回图片文字。
+		'max_output_tokens': 1500,
 	}
 	headers = {'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'}
 	# 走面板同一个出口代理，而不是直连：容器内 `<你的网关域名>` 解析到 127.0.0.1
@@ -109,11 +109,16 @@ async def solve_image_result(image: str) -> SolveResult:
 	proxy = (os.getenv('CHECKIN_HTTP_PROXY') or os.getenv('CHECKIN_PROXY_URL') or '').strip() or None
 	try:
 		async with httpx.AsyncClient(timeout=VISION_TIMEOUT_S, proxy=proxy, trust_env=False) as client:
-			resp = await client.post(f'{base}/chat/completions', json=payload, headers=headers)
+			resp = await client.post(f'{base}/responses', json=payload, headers=headers)
 		if not resp.is_success:
 			return SolveResult(error=f'视觉服务 HTTP {resp.status_code}')
 		body = resp.json()
-		content = ((body.get('choices') or [{}])[0].get('message') or {}).get('content', '')
+		# Responses 的 output 可能先有 reasoning；只收集最终消息里的文字。
+		content = body.get('output_text') or ''.join(
+			part.get('text', '')
+			for item in body.get('output', []) if item.get('type') == 'message'
+			for part in item.get('content', []) if part.get('type') == 'output_text'
+		)
 		answer = _clean(content)
 		return SolveResult(answer=answer) if answer else SolveResult(error='视觉服务未返回可用内容')
 	except httpx.TimeoutException:

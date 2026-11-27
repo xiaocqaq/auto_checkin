@@ -5,7 +5,7 @@
 
     GET  /api/v1/auth/me                -> {id, email, balance, free_balance, ...}
     POST /api/v1/auth/login             -> {access_token, refresh_token, user}
-                                           需要 body 带 `turnstile_token`
+                                           开启 Turnstile 时需要对应 token
     POST /api/v1/auth/refresh           -> 用 refresh_token 换新 access_token
     GET  /api/v1/check-in/status        -> {enabled, checked_in_today, current_streak,
                                             today_reward, free_balance, ...}
@@ -14,7 +14,7 @@
 
 三条实测结论（2026-10-12）：
 
-1. **只有登录要 Turnstile，签到不要**。`check-in/status` 里 `turnstile_required` 为
+1. **登录按站点配置决定是否要 Turnstile，签到通常不要**。`check-in/status` 里 `turnstile_required` 为
    false，`POST /check-in` 的 `turnstile_token` 传空串即可。所以**日常签到纯 HTTP**，
    不必每天开浏览器。
 2. **登录必须用有头浏览器，且要走完整条流程**。无头下 Cloudflare 直接判为机器人
@@ -105,7 +105,7 @@ def _error_of(response: httpx.Response) -> str:
 # Cloudflare 判为机器人，widget 是空框）；后者只找 `input[type=checkbox]`，而这站的
 # 复选框画在 div 上（`.turnstile-wrapper` 左侧），必须按坐标点。
 async def browser_login(base_url: str, username: str, password: str, profile_name: str) -> dict:
-	"""在登录页上完整走一遍：点 Turnstile -> 填表单 -> 提交 -> 读凭据。
+	"""在登录页上完整走一遍：按需点 Turnstile -> 填表单 -> 提交 -> 读凭据。
 
 	返回 `{access_token, refresh_token, user}`；失败抛异常。**必须 headless=False**
 	（容器内 Xvfb `:99`），无头下 Cloudflare 不给 token。
@@ -141,27 +141,33 @@ async def browser_login(base_url: str, username: str, password: str, profile_nam
 		# 全落空）。按固定时间等水合即可。
 		await asyncio.sleep(8)
 
-		# 1) 先点 Turnstile 拿到 token（提交前必须有）
-		box = None
-		try:
-			box = await page.locator('.turnstile-wrapper').first.bounding_box()
-		except Exception:
+		# 等登录表单水合完成；只有页面实际挂载了 Turnstile 才等待 token。
+		await page.wait_for_selector('#email', state='visible', timeout=15000)
+		challenge = page.locator(
+			'.turnstile-wrapper, .cf-turnstile, input[name="cf-turnstile-response"], '
+			'iframe[src*="challenges.cloudflare.com"]'
+		)
+		if await challenge.count():
 			box = None
-		token = None
-		for i in range(25):
-			token = await page.evaluate(
-				"() => { const e = document.querySelector('input[name=cf-turnstile-response]');"
-				' return e && e.value && e.value.length > 20 ? e.value : null; }'
-			)
-			if token:
-				break
-			if box:
-				# 复选框在容器左侧（不是 `<input>`）；几个偏移轮流点，单偏移容易空手。
-				dx = (24, 30, 28, 24)[i % 4]
-				await page.mouse.click(box['x'] + dx, box['y'] + box['height'] / 2)
-			await asyncio.sleep(2)
-		if not token:
-			raise RuntimeError('Turnstile 未通过（Cloudflare 没给 token）')
+			try:
+				box = await page.locator('.turnstile-wrapper').first.bounding_box()
+			except Exception:
+				box = None
+			token = None
+			for i in range(25):
+				token = await page.evaluate(
+					"() => { const e = document.querySelector('input[name=cf-turnstile-response]');"
+					' return e && e.value && e.value.length > 20 ? e.value : null; }'
+				)
+				if token:
+					break
+				if box:
+					# 复选框在容器左侧（不是 `<input>`）；几个偏移轮流点，单偏移容易空手。
+					dx = (24, 30, 28, 24)[i % 4]
+					await page.mouse.click(box['x'] + dx, box['y'] + box['height'] / 2)
+				await asyncio.sleep(2)
+			if not token:
+				raise RuntimeError('Turnstile 未通过（Cloudflare 没给 token）')
 
 		# 2) 填表单 + 提交
 		await page.fill('#email', username)
@@ -215,7 +221,7 @@ async def check_in(login: Login, site: Optional[SiteInfo] = None) -> Outcome:
 	token = login.access_token
 	session = login.session
 
-	# 三段凭据降级：现成 token -> refresh_token 换新 -> 重新登录（要 mint Turnstile）。
+	# 三段凭据降级：现成 token -> refresh_token 换新 -> 重新登录（按需过 Turnstile）。
 	# 1) 有 token 就直接读状态
 	status = None
 	if token:
